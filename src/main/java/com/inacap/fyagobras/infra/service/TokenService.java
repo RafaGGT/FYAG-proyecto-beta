@@ -34,47 +34,129 @@ public class TokenService {
         }
     }
 
-    // Token de acceso: vence en 30 min y lleva el rol como claim
+    // Genera un access token JWT para el usuario dado.
+// Vence en 30 min y lleva el rol como claim, para que el backend sepa
+// los permisos del usuario sin consultar la BD en cada request.
     public String generarToken(Usuario usuario) {
         try {
+            // Paso 1: Crear el algoritmo de firma HMAC-SHA256 con la clave secreta.
+            // Es la misma clave que usa verificarToken() para validar la firma.
             var algoritmo = Algorithm.HMAC256(secret);
+
+            // Paso 2: Iniciar la construcción del token.
             return JWT.create()
-                    .withIssuer(ISSUER) //
+
+                    // Paso 3: Claim "iss" (emisor): identifica a nuestra app como
+                    // quien emitió el token. verificarToken() lo exige después.
+                    .withIssuer(ISSUER)
+
+                    // Paso 4: Claim "sub" (subject): aquí se usa el username del usuario.
+                    // Ojo: el refresh token usa el ID como subject; mantén en mente
+                    // esa diferencia al leer el subject en cada flujo.
                     .withSubject(usuario.getUsername())
-                    .withClaim("type", "access") // marca este token como de acceso
-                    .withClaim("role", usuario.getRole().name()) // para llamar el rol sin llamarte
+
+                    // Paso 5: Claim personalizado "type" = "access".
+                    // Marca el token como de acceso; verificarToken(token, "access")
+                    // rechazará un refresh token usado en un endpoint normal.
+                    .withClaim("type", "access")
+
+                    // Paso 6: Claim personalizado "role" con el nombre del rol
+                    // (ej. "ADMIN", "USER"). Permite autorizar por rol leyendo
+                    // solo el token, sin ir a la BD en cada petición.
+                    .withClaim("role", usuario.getRole().name())
+
+                    // Paso 7: Claim "exp" (expiración): fecha límite de validez (30 min).
+                    // Pasado ese momento, la verificación falla automáticamente.
                     .withExpiresAt(fechaExpiracionAcceso())
+
+                    // Paso 8: Firmar el token y devolver el JWT final en formato
+                    // String (header.payload.firma).
                     .sign(algoritmo);
-        } catch (JWTCreationException exception){
+
+        } catch (JWTCreationException exception) {
+            // Paso 9: Si falla la creación (firma o configuración inválida),
+            // se lanza una RuntimeException con la causa original para depuración.
             throw new RuntimeException("error al generar el token JWT", exception);
         }
     }
-    // Token de refresco: vence en 8 h y solo sirve en /login/actualizar-token
+    // Genera un refresh token JWT para el usuario dado.
+// Vence en 8 h y solo debe aceptarse en /login/actualizar-token
+// (el claim "type" = "refresh" lo distingue del access token).
     public String generarRefreshToken(Usuario usuario) {
         try {
+            // Paso 1: Crear el algoritmo de firma HMAC-SHA256 con la clave secreta.
+            // Es la misma clave que usa verificarToken() para validar la firma.
             var algoritmo = Algorithm.HMAC256(secret);
+
+            // Paso 2: Iniciar la construcción del token.
             return JWT.create()
+
+                    // Paso 3: Claim "iss" (emisor): identifica a nuestra app como
+                    // quien emitió el token. verificarToken() lo exige después.
                     .withIssuer(ISSUER)
+
+                    // Paso 4: Claim "sub" (subject): el ID del usuario dueño del token.
+                    // Se guarda como String porque el estándar JWT lo define así.
                     .withSubject(usuario.getId().toString())
-                    .withClaim("type", "refresh") // marca este token como de refresco
+
+                    // Paso 5: Claim personalizado "type" = "refresh".
+                    // Marca el token como de refresco; verificarToken(token, "refresh")
+                    // rechazará cualquier token con otro valor (ej. "access").
+                    .withClaim("type", "refresh")
+
+                    // Paso 6: Claim "exp" (expiración): fecha límite de validez (8 h).
+                    // Pasado ese momento, la verificación falla automáticamente.
                     .withExpiresAt(fechaExpiracionRefresh())
+
+                    // Paso 7: Firmar el token con el algoritmo y devolver el JWT
+                    // final en formato String (header.payload.firma).
                     .sign(algoritmo);
-        } catch (JWTCreationException exception){
+
+        } catch (JWTCreationException exception) {
+            // Paso 8: Si falla la creación (por ejemplo, firma o configuración
+            // inválida), se lanza una RuntimeException con la causa original
+            // para facilitar la depuración.
             throw new RuntimeException("Error al generar el refresh token JWT", exception);
         }
     }
 
-    // Verifica firma + expiración + issuer, y además que el claim "type" coincida
-// con lo que el endpoint espera recibir (access o refresh, nunca el otro)
+    // Verifica un token JWT: firma, expiración, issuer y tipo de token
+// (access o refresh). Retorna el token decodificado si todo es válido.
     public DecodedJWT verificarToken(String tokenJWT, String tipoEsperado) {
         try {
+            // Paso 1: Crear el algoritmo de firma HMAC-SHA256 con la clave secreta.
+            // Debe ser la MISMA clave con la que se firmó el token al generarlo;
+            // si no coincide, la verificación de firma falla.
             var algoritmo = Algorithm.HMAC256(secret);
+
+            // Paso 2: Construir el verificador con las reglas que el token debe cumplir.
             return JWT.require(algoritmo)
+
+                    // Paso 3: Exigir que el claim "iss" (emisor) sea el de nuestra app.
+                    // Descarta tokens firmados por otro sistema, aunque la firma sea válida.
                     .withIssuer(ISSUER)
-                    .withClaim("type", tipoEsperado) // rechaza el token si el claim no coincide
+
+                    // Paso 4: Exigir que el claim personalizado "type" sea el esperado
+                    // ("access" o "refresh"). Evita usar un refresh token como access
+                    // token (o al revés) en un endpoint que no corresponde.
+                    .withClaim("type", tipoEsperado)
+
+                    // Paso 5: Construir el verificador con todas las reglas anteriores.
+                    // La expiración ("exp") se valida automáticamente por defecto.
                     .build()
+
+                    // Paso 6: Ejecutar la verificación sobre el token recibido.
+                    // Comprueba: firma, expiración, issuer y claim "type".
+                    // Si todo es correcto, devuelve el token decodificado
+                    // (permite leer subject, claims, etc.).
                     .verify(tokenJWT);
+
         } catch (JWTVerificationException exception) {
+            // Paso 7: Si falla cualquier validación (firma inválida, token expirado,
+            // issuer incorrecto, tipo distinto o formato malformado), la librería
+            // lanza JWTVerificationException. La envolvemos en nuestra excepción
+            // propia para que el manejador global responda 401/403 de forma
+            // consistente, conservando la causa original para depuración.
             throw new TokenInvalidoException("Token JWT inválido o expirado", exception);
         }
     }

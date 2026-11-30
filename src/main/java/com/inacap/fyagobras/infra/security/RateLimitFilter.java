@@ -61,32 +61,50 @@ public class RateLimitFilter extends OncePerRequestFilter {
      * @throws ServletException si falla un filtro posterior
      * @throws IOException si ocurre un error de entrada o salida
      */
+    // Filtro de rate limiting: limita los intentos de login por IP para frenar
+// ataques de fuerza bruta. Se ejecuta una vez por request, antes del controlador.
     @Override
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
+
+        // Paso 1: Obtener la ruta de la request (sin contexto ni query params).
         String path = request.getServletPath();
 
-        // Solo aplica rate limiting a /login
+        // Paso 2: Aplicar el límite SOLO a /login. Cualquier otra ruta pasa directo
+        // al siguiente filtro y se corta el método con return.
+        // Nota: equals exacto, así /login/actualizar-token NO tiene rate limit.
         if (!path.equals("/login")) {
             filterChain.doFilter(request, response);
             return;
         }
 
-        // Obtiene la IP del cliente
+        // Paso 3: Identificar al cliente por su IP. Detrás de un proxy (ej. Nginx),
+        // getRemoteAddr() devolvería la IP del proxy, así que primero se mira
+        // el header X-Forwarded-For, que lleva la IP original del cliente.
         String ip = request.getHeader("X-Forwarded-For");
+
+        // Paso 4: Si no hay header (conexión directa, sin proxy), usar la IP
+        // de la conexión.
         if (ip == null || ip.isEmpty()) {
             ip = request.getRemoteAddr();
         }
 
+        // Paso 5: Obtener el "bucket" de esta IP (algoritmo token bucket de Bucket4j).
+        // Cada IP tiene su propio cubo de tokens que se recarga con el tiempo.
         Bucket bucket = obtenerBucket(ip);
 
+        // Paso 6: Intentar consumir 1 token. Cada intento de login cuesta un token.
         if (bucket.tryConsume(1)) {
-            // Tiene tokens disponibles → deja pasar
+            // Paso 7: Había token disponible: dejar pasar la request al login.
             filterChain.doFilter(request, response);
         } else {
-            // Sin tokens → demasiadas peticiones (mismo formato que el resto de errores)
+            // Paso 8: Cubo vacío: responder 429 (Too Many Requests) y NO continuar
+            // la cadena, así la request nunca llega al controlador de login.
             response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+
+            // Paso 9: Mismo formato (problem+json) que el resto de errores de la API,
+            // para que el frontend maneje todos los errores igual.
             response.setContentType("application/problem+json");
             response.setCharacterEncoding("UTF-8");
             response.getWriter().write("{\"status\":429,\"detail\":\"Demasiados intentos. Espera 15 minutos.\"}");

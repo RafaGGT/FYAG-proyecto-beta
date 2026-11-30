@@ -47,59 +47,85 @@ public class SecurityFilter extends OncePerRequestFilter {
      * @throws ServletException si falla un filtro posterior
      * @throws IOException si ocurre un error de entrada o salida
      */
+// Filtro de autenticación JWT: se ejecuta una vez por request, antes de llegar
+// al controlador. Decide si la request queda autenticada en Spring Security
+// o se corta con 401/403.
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
-        // Saltar rutas públicas y preflight OPTIONS
 
+        // Paso 1: Leer método HTTP y ruta de la request para decidir si se filtra.
         String method = request.getMethod();
         String path = request.getRequestURI();
+
+        // Paso 2: Saltar rutas públicas y preflight CORS.
+        // - OPTIONS: los navegadores lo envían sin token antes de la request real.
+        // - /login...: incluye login y /login/actualizar-token, que no usan access token.
+        // Se continúa la cadena sin autenticar y se corta el método con return.
         if ("OPTIONS".equalsIgnoreCase(method)
-                || path.startsWith("/login")){
+                || path.startsWith("/login")) {
             filterChain.doFilter(request, response);
             return;
         }
-        // Sin token en una ruta protegida: 401
+
+        // Paso 3: Extraer el token del header (normalmente "Authorization: Bearer ...").
         var tokenJWT = recuperarToken(request);
 
+        // Paso 4: Ruta protegida sin token: responder 401 y cortar la cadena.
         if (tokenJWT == null) {
             errorSeguridadHandler.escribir(response, 401, "No autenticado");
             return;
         }
 
         try {
-            // Extrae el username del subject del token (ya validado en tokenService.getSubject)
+            // Paso 5: Validar el token y obtener el subject (username).
+            // Aquí se verifican firma, expiración, issuer y tipo; si algo falla,
+            // lanza excepción y se va al catch.
             var subject = tokenService.getSubject(tokenJWT);
 
-            // El usuario se consulta en cada request, así desactivar una cuenta o cambiar su rol aplica de inmediato
+            // Paso 6: Buscar al usuario en BD en cada request. Más costoso que confiar
+            // solo en el token, pero desactivar una cuenta o cambiar su rol
+            // se aplica de inmediato.
             var usuarioOpt = repository.findByUsername(subject);
+
+            // Paso 7: Token válido pero usuario inexistente (ej. eliminado): 401.
             if (usuarioOpt.isEmpty()) {
                 errorSeguridadHandler.escribir(response, 401, "No autenticado");
                 return;
             }
             var usuario = usuarioOpt.get();
+
+            // Paso 8: Cuenta desactivada: 401, aunque el token siga vigente.
             if (!usuario.isEnabled()) {
                 errorSeguridadHandler.escribir(response, 401, "No autenticado");
                 return;
             }
-            // Con contraseña temporal solo puede ver su perfil y cambiar la clave
+
+            // Paso 9: Si tiene contraseña temporal, solo se permiten las rutas de
+            // ver perfil y cambiar clave (permitidaConCambioPendiente). El resto: 403.
+            // Es 403 y no 401 porque SÍ está autenticado, pero no autorizado aún.
             if (usuario.isDebeCambiarPassword() && !permitidaConCambioPendiente(method, path)) {
                 errorSeguridadHandler.escribir(response, 403, "Debe cambiar su contraseña antes de continuar");
                 return;
             }
 
-            // Solo si pasó los chequeos anteriores se autentica la request en el contexto de Spring Security
+            // Paso 10: Todos los chequeos pasaron: registrar la autenticación en el
+            // contexto de Spring Security. Los roles salen de getAuthorities() (BD),
+            // por eso @PreAuthorize/hasRole funcionan con el rol actual.
             var authentication = new UsernamePasswordAuthenticationToken(usuario, null, usuario.getAuthorities());
             SecurityContextHolder.getContext().setAuthentication(authentication);
+
         } catch (Exception e) {
-            // Captura firma inválida, token expirado, issuer incorrecto, etc.
+            // Paso 11: Cualquier fallo al validar el token (firma inválida, expirado,
+            // issuer o tipo incorrecto, formato malformado) responde 401.
+            // Se loguea en nivel debug para no llenar los logs en producción.
             log.debug("Token JWT inválido o expirado: {}", e.getMessage());
             errorSeguridadHandler.escribir(response, 401, "Token inválido o expirado");
             return;
         }
 
+        // Paso 12: Request autenticada: continuar con el siguiente filtro / controlador.
         filterChain.doFilter(request, response);
     }
-
     // Extrae el token del header "Authorization: Bearer <token>"
     /**
      * Extrae el token desde el encabezado {@code Authorization: Bearer ...}.
